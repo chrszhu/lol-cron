@@ -130,6 +130,9 @@ jobs:
           DB_BACKEND: "duckdb"
           DUCKDB_PATH: "data/lol.duckdb"
           GAP_FILL_DISABLED: "1"
+          # Per-region Riot fetch deadline: 3 × 75 min + compute + cache I/O
+          # stays well under the 350-min job timeout (a timeout loses the run).
+          REFRESH_MAX_MINUTES: "75"
           RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
           MAX_RU_IN: ${{ github.event.inputs.max_ru_per_run || '975000' }}
           REGION_IN: ${{ github.event.inputs.region || 'all' }}
