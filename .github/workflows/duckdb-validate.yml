@@ -70,6 +70,13 @@ jobs:
     timeout-minutes: 350
 
     steps:
+      # Evaluated at job start: the Sunday 00:00 UTC run is the weekly backup.
+      - name: Pick DuckDB backup retention
+        id: backup
+        run: |
+          if [ "$(date -u +%u)" = 7 ] && [ "$(date -u +%H)" -lt 6 ]; then echo "days=90"; else echo "days=7"; fi >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
       - name: Checkout private source repo (chrszhu/lol)
         uses: actions/checkout@v4
         with:
@@ -99,6 +106,23 @@ jobs:
           key: lol-duckdb-${{ github.run_id }}
           restore-keys: |
             lol-duckdb-
+
+      # Cache entries are evicted after 7 days unused. If the cron was down that
+      # long, fall back to the newest uploaded DuckDB artifact (7-day per-run
+      # copies + a 90-day weekly backup) instead of re-seeding from scratch.
+      - name: Restore DuckDB from artifact backup (cache miss only)
+        working-directory: match-analytics-fastapi
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f data/lol.duckdb ]; then echo "Cache restored — no fallback needed."; exit 0; fi
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=lol-duckdb-file&per_page=20" \
+                 --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .id // empty')
+          if [ -z "$id" ]; then echo "⚠️ No cache and no artifact backup — starting from an empty DB."; exit 0; fi
+          mkdir -p data
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > /tmp/db.zip
+          unzip -o /tmp/db.zip -d data/ && rm /tmp/db.zip
+          ls -lh data/lol.duckdb && echo "♻️ Restored DuckDB from artifact $id"
 
       - name: Run pipeline on DuckDB
         working-directory: match-analytics-fastapi
@@ -158,6 +182,7 @@ jobs:
           git add static-data/build-orders static-data/item-timelines \
                   static-data/matchups static-data/matchup-runes \
                   static-data/matchup-builds static-data/matchup-timelines \
+                  static-data/matchups-alltime \
                   static-data/history \
                   static-data/ban-rates.json static-data/ban-rates-all.json \
                   static-data/pick-rates.json static-data/pick-rates-all.json \
@@ -272,11 +297,14 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
-      - name: Upload DuckDB file (for local inspection)
-        if: always()
+      # Doubles as the backup the cache-miss fallback restores from, so only
+      # upload after a successful run. The Sunday 00:00 UTC run keeps its copy
+      # for 90 days; the rest for 7 (cache eviction window).
+      - name: Upload DuckDB file (backup + local inspection)
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: lol-duckdb-file
           path: match-analytics-fastapi/data/lol.duckdb
-          retention-days: 14
+          retention-days: ${{ steps.backup.outputs.days }}
           if-no-files-found: warn
