@@ -35,13 +35,13 @@ on:
   # sites. Every 6h keeps the DuckDB actions/cache "warm" (well under the 7-day
   # eviction window) and keeps pulling each ladder player's newly-played games.
   schedule:
-    - cron: "0 */6 * * *"   # every 6 hours, both regions, bounded chunk
+    - cron: "0 */6 * * *"   # every 6 hours, all regions, bounded chunk
   workflow_dispatch:
     inputs:
       region:
-        description: "Region to seed into DuckDB (na1, kr, or both)"
+        description: "Region(s) to seed into DuckDB (na1, kr, euw1, or all)"
         required: false
-        default: "both"
+        default: "all"
       skip_refresh:
         description: "Skip player match refresh (true to only re-export from existing DuckDB)"
         required: false
@@ -102,7 +102,7 @@ jobs:
           GAP_FILL_DISABLED: "1"
           RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
           MAX_RU_IN: ${{ github.event.inputs.max_ru_per_run || '2000000' }}
-          REGION_IN: ${{ github.event.inputs.region || 'both' }}
+          REGION_IN: ${{ github.event.inputs.region || 'all' }}
           SKIP_REFRESH: ${{ github.event.inputs.skip_refresh || 'false' }}
           # NOTE: DATABASE_URL intentionally UNSET — DuckDB needs no cloud DB.
         run: |
@@ -122,16 +122,20 @@ jobs:
           SKIP=""
           [ "$SKIP_REFRESH" = "true" ] && SKIP="--skip-refresh"
 
-          # One shared DuckDB file aggregates BOTH regions. For region=both we
-          # fetch KR matches first (fetch-only), then run NA in FULL mode so the
+          # One shared DuckDB file aggregates ALL regions. For region=all we fetch
+          # KR + EUW matches first (fetch-only), then run NA in FULL mode so the
           # matchup/rate/build-order compute runs once over the combined data.
+          # Riot rate limits are per routing cluster (asia/europe/americas), so
+          # each region gets its own budget; each fetch is also bounded by the
+          # per-run match cap, keeping the whole job well under the 350-min limit.
           run_full ()  { echo "=== $1 (full compute) ==="; python run_weekly_refresh.py --region "$1" $SKIP; }
           run_fetch () { echo "=== $1 (fetch only) ===";  python run_weekly_refresh.py --region "$1" --skip-rates --skip-matchups --skip-build-order $SKIP; }
 
           case "$REGION_IN" in
-            both) run_fetch kr; run_full na1 ;;
-            kr)   run_full kr ;;
-            *)    run_full na1 ;;
+            all|both) run_fetch kr; run_fetch euw1; run_full na1 ;;
+            kr)       run_full kr ;;
+            euw1)     run_full euw1 ;;
+            *)        run_full na1 ;;
           esac
 
       # Commit the freshly-computed static datasets back to chrszhu/lol so the
