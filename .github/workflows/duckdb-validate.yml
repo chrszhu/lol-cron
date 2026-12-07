@@ -47,15 +47,21 @@ on:
         required: false
         default: "false"
       max_ru_per_run:
-        description: "Match cap this run (~650 RU/match). Default ~3000 keeps each run inside the 350-min CI limit so progress is SAVED. 0 = unlimited (will time out on a full ladder — only for small DBs)."
+        description: "Per-REGION match cap (~650 RU/match). Default 975000 ≈ 1500 matches/region ≈ 60 min at the personal-key rate limit, so 3 regions + compute stay well inside the 350-min CI limit and progress is SAVED. 0 = unlimited (will time out on a full ladder — only for small DBs)."
         required: false
-        default: "2000000"
+        default: "975000"
 
 # Never let two accumulation runs touch the shared DuckDB cache at once — that
 # would let one run's save clobber the other's data. Queue instead.
 concurrency:
   group: duckdb-accumulate
   cancel-in-progress: false
+
+# actions: write — delete superseded DuckDB cache entries and keep the scheduled
+# workflow enabled (GitHub disables schedules after 60 days without commits).
+permissions:
+  contents: read
+  actions: write
 
 jobs:
   duckdb-validate:
@@ -101,7 +107,7 @@ jobs:
           DUCKDB_PATH: "data/lol.duckdb"
           GAP_FILL_DISABLED: "1"
           RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
-          MAX_RU_IN: ${{ github.event.inputs.max_ru_per_run || '2000000' }}
+          MAX_RU_IN: ${{ github.event.inputs.max_ru_per_run || '975000' }}
           REGION_IN: ${{ github.event.inputs.region || 'all' }}
           SKIP_REFRESH: ${{ github.event.inputs.skip_refresh || 'false' }}
           # NOTE: DATABASE_URL intentionally UNSET — DuckDB needs no cloud DB.
@@ -164,7 +170,67 @@ jobs:
           git commit -m "data: auto-refresh static datasets from DuckDB [skip ci]
 
           Scheduled DuckDB accumulation run ${GITHUB_RUN_ID}."
-          git push
+          # Rebase onto anything pushed while this (multi-hour) run was going,
+          # otherwise the push is rejected, the job fails and the DuckDB cache
+          # for this whole run is never saved.
+          for attempt in 1 2 3; do
+            git pull --rebase origin main && git push && break
+            sleep 5
+          done
+
+      # DuckDB never shrinks its file after deletes (retention prune, pg_cache
+      # purge, rewritten cache rows), so rebuild it into a fresh file each run.
+      # Only swapped in if every table's row count matches; on any failure the
+      # original file is kept and the run still saves it.
+      - name: Compact DuckDB file
+        if: success()
+        continue-on-error: true
+        working-directory: match-analytics-fastapi
+        run: |
+          python - <<'EOF'
+          import duckdb, os
+          src, tmp = "data/lol.duckdb", "data/compact.duckdb"
+          if os.path.exists(tmp):
+              os.remove(tmp)
+          before = os.path.getsize(src)
+          con = duckdb.connect(tmp)
+          con.execute(f"ATTACH '{src}' AS src (READ_ONLY)")
+          con.execute("COPY FROM DATABASE src TO compact")
+          tables = [r[0] for r in con.execute(
+              "SELECT table_name FROM duckdb_tables() WHERE database_name = 'src'").fetchall()]
+          for t in tables:
+              a = con.execute(f'SELECT count(*) FROM src."{t}"').fetchone()[0]
+              b = con.execute(f'SELECT count(*) FROM compact."{t}"').fetchone()[0]
+              assert a == b, f"row count mismatch in {t}: {a} != {b}"
+          con.execute("DETACH src")
+          con.execute("CHECKPOINT")
+          con.close()
+          os.replace(tmp, src)
+          print(f"Compacted {len(tables)} tables: {before/1048576:.0f} MB -> {os.path.getsize(src)/1048576:.0f} MB")
+          EOF
+
+      # Each run saves a new run_id-keyed cache entry; drop all but the newest
+      # existing one (the copy this run restored). After this run's post-save
+      # there are exactly two: the previous state (rollback) + the new one.
+      - name: Prune superseded DuckDB cache entries
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ids=$(gh cache list --repo "$GITHUB_REPOSITORY" --key lol-duckdb- \
+                  --sort created_at --order desc --limit 100 --json id --jq '.[1:][].id')
+          for id in $ids; do
+            gh cache delete "$id" --repo "$GITHUB_REPOSITORY" && echo "deleted cache $id"
+          done
+          gh cache list --repo "$GITHUB_REPOSITORY" --key lol-duckdb-
+
+      - name: Keep scheduled workflow enabled
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/duckdb-validate.yml/enable"
 
       - name: Summarize DuckDB contents
         if: always()
