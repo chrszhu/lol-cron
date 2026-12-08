@@ -201,10 +201,16 @@ jobs:
           # Rebase onto anything pushed while this (multi-hour) run was going,
           # otherwise the push is rejected, the job fails and the DuckDB cache
           # for this whole run is never saved.
+          # --autostash: the pipeline also touches files outside the git add
+          # list above, and unstaged changes would otherwise block the rebase.
+          # If every attempt fails, warn but let the job succeed so the DuckDB
+          # cache is still saved; the next run re-commits fresh statics.
+          pushed=0
           for attempt in 1 2 3; do
-            git pull --rebase origin main && git push && break
+            if git pull --rebase --autostash origin main && git push; then pushed=1; break; fi
             sleep 5
           done
+          [ "$pushed" = 1 ] || echo "::warning::static-data push failed after 3 attempts"
 
       # DuckDB never shrinks its file after deletes (retention prune, pg_cache
       # purge, rewritten cache rows), so rebuild it into a fresh file each run.
