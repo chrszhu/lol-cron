@@ -3,112 +3,104 @@ name: DuckDB Refresh (accumulate + commit statics)
 # ─────────────────────────────────────────────────────────────────────────────
 # PURPOSE
 #   The live data pipeline, running entirely on the embedded DuckDB backend
-#   (DB_BACKEND=duckdb) — no CockroachDB, no RU metering:
+#   (DB_BACKEND=duckdb). The DuckDB file is persisted between runs via
+#   actions/cache, so each run ACCUMULATES Challenger + Grandmaster games
+#   (raw matches rotate out after the last 3 patches; see seed_pipeline.py).
 #
-#     • Runs the exact same pipeline as the weekly cron (run_weekly_refresh.py),
-#       but against a local, file-based DuckDB — no CockroachDB, no RU metering.
-#     • The DuckDB file is persisted between runs via actions/cache, so each run
-#       ACCUMULATES data over time (self-seeds from the live Challenger/GM/Master
-#       ladder), like other stats sites building a patch sample.
-#     • After computing, it COMMITS the refreshed static-data/ back to chrszhu/lol
-#       (overlay, never delete), which triggers a Vercel redeploy. The live site
-#       serves these DuckDB-produced JSON datasets directly (CockroachDB is off).
-#     • The static-data/ is also uploaded as an artifact for inspection.
+#   Fan-out / fan-in:
+#     fetch   (matrix kr / euw1 / na1, in parallel) — each job restores the
+#             shared DuckDB, fetches its region from Riot (rate limits are per
+#             routing cluster, so regions don't slow each other down) and
+#             uploads only the rows it added (duckdb_parallel.py export).
+#     compute — restores the DuckDB, merges the region deltas, runs the full
+#             compute (retention, matchups, rates, build orders, exports),
+#             commits static-data/ back to chrszhu/lol (→ Vercel redeploy),
+#             compacts + saves the DuckDB cache and uploads a backup artifact.
+#   A failed region only loses that region's fetch this run; the others are
+#   still merged and published.
 #
-#   Restore point for the good data (if ever needed):
+#   Restore point for the pre-DuckDB data (if ever needed):
 #     git tag  pre-duckdb-snapshot-2026-10-11   (chrszhu/lol @ e8977c2)
 #
-# HOW TO USE
-#   Actions → "DuckDB Validation (safe, no-commit)" → Run workflow.
-#   Run it a handful of times (each run fetches more ladder data, capped by
-#   MAX_RU_PER_RUN-equivalent time budget) until the DuckDB file has enough
-#   games, then download the "duckdb-static-data" artifact and compare.
-#
-# Secrets required in THIS repo (same as weekly-seed.yml, minus DATABASE_URL):
-#   PRIVATE_REPO_PAT — fine-grained PAT scoped to chrszhu/lol (Contents: WRITE —
-#                      needed so the commit step can push refreshed statics back)
+# Secrets required in THIS repo:
+#   PRIVATE_REPO_PAT — fine-grained PAT scoped to chrszhu/lol (Contents: WRITE)
 #   RIOT_API_KEY     — Riot Games API key
 # ─────────────────────────────────────────────────────────────────────────────
 
 on:
-  # Scheduled accumulation: build up current-patch sample over time, like other
-  # sites. Every 6h keeps the DuckDB actions/cache "warm" (well under the 7-day
-  # eviction window) and keeps pulling each ladder player's newly-played games.
   schedule:
-    - cron: "0 */6 * * *"   # every 6 hours, all regions, bounded chunk
+    - cron: "0 */6 * * *"   # every 6 hours
   workflow_dispatch:
     inputs:
-      region:
-        description: "Region(s) to seed into DuckDB (na1, kr, euw1, or all)"
-        required: false
-        default: "all"
       skip_refresh:
-        description: "Skip player match refresh (true to only re-export from existing DuckDB)"
+        description: "Skip the Riot fetch (true = only re-compute/re-export from the existing DuckDB)"
         required: false
         default: "false"
       max_ru_per_run:
-        description: "Per-REGION match cap (~650 RU/match). Default 975000 ≈ 1500 matches/region ≈ 60 min at the personal-key rate limit, so 3 regions + compute stay well inside the 350-min CI limit and progress is SAVED. 0 = unlimited (will time out on a full ladder — only for small DBs)."
+        description: "Per-region match cap (~650 RU/match). 1950000 ≈ 3000 matches/region."
         required: false
-        default: "975000"
+        default: "1950000"
+      refresh_max_minutes:
+        description: "Per-region Riot fetch deadline in minutes."
+        required: false
+        default: "150"
 
-# Never let two accumulation runs touch the shared DuckDB cache at once — that
-# would let one run's save clobber the other's data. Queue instead.
+# Never let two runs touch the shared DuckDB cache at once — queue instead.
 concurrency:
   group: duckdb-accumulate
   cancel-in-progress: false
 
-# actions: write — delete superseded DuckDB cache entries and keep the scheduled
-# workflow enabled (GitHub disables schedules after 60 days without commits).
+# actions: write — delete superseded DuckDB cache entries, read backup
+# artifacts, and keep the schedule enabled (GitHub disables schedules after
+# 60 days without commits).
 permissions:
   contents: read
   actions: write
 
+env:
+  DB_BACKEND: "duckdb"
+  DUCKDB_PATH: "data/lol.duckdb"
+  GAP_FILL_DISABLED: "1"
+  RU_BUDGET_ENABLED: "1"
+  MAX_RU_PER_RUN: ${{ github.event.inputs.max_ru_per_run || '1950000' }}
+  REFRESH_MAX_MINUTES: ${{ github.event.inputs.refresh_max_minutes || '150' }}
+
 jobs:
-  duckdb-validate:
-    name: Run pipeline against embedded DuckDB
+  fetch:
+    name: Fetch ${{ matrix.region }}
+    if: ${{ github.event.inputs.skip_refresh != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 350
-
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        region: [kr, euw1, na1]
     steps:
-      # Evaluated at job start: the Sunday 00:00 UTC run is the weekly backup.
-      - name: Pick DuckDB backup retention
-        id: backup
-        run: |
-          if [ "$(date -u +%u)" = 7 ] && [ "$(date -u +%H)" -lt 6 ]; then echo "days=90"; else echo "days=7"; fi >> "$GITHUB_OUTPUT"
-          cat "$GITHUB_OUTPUT"
-
-      - name: Checkout private source repo (chrszhu/lol)
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           repository: chrszhu/lol
           token: ${{ secrets.PRIVATE_REPO_PAT }}
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: "pip"
           cache-dependency-path: match-analytics-fastapi/requirements.txt
 
-      - name: Install dependencies (incl. duckdb + pytz)
-        run: |
+      - run: |
           pip install -r match-analytics-fastapi/requirements.txt \
                       -r match-analytics-fastapi/requirements-server.txt
 
-      # Persist the DuckDB file across dispatches. The run_id-suffixed key is
-      # always "new" (so the post-step saves a fresh copy), while restore-keys
-      # loads the most recent previous copy — the standard accumulating-cache
-      # pattern. First run finds nothing and starts from an empty DB.
-      - name: Restore DuckDB file (accumulating cache)
-        uses: actions/cache@v4
+      - name: Restore DuckDB (read-only use)
+        uses: actions/cache/restore@v4
         with:
           path: match-analytics-fastapi/data/lol.duckdb
-          key: lol-duckdb-${{ github.run_id }}
+          key: lol-duckdb-restore-only-${{ github.run_id }}
           restore-keys: |
             lol-duckdb-
 
       # Cache entries are evicted after 7 days unused. If the cron was down that
-      # long, fall back to the newest uploaded DuckDB artifact (7-day per-run
+      # long, fall back to the newest DuckDB backup artifact (7-day per-run
       # copies + a 90-day weekly backup) instead of re-seeding from scratch.
       - name: Restore DuckDB from artifact backup (cache miss only)
         working-directory: match-analytics-fastapi
@@ -118,65 +110,111 @@ jobs:
           if [ -f data/lol.duckdb ]; then echo "Cache restored — no fallback needed."; exit 0; fi
           id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=lol-duckdb-file&per_page=20" \
                  --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .id // empty')
-          if [ -z "$id" ]; then echo "⚠️ No cache and no artifact backup — starting from an empty DB."; exit 0; fi
+          if [ -z "$id" ]; then echo "::warning::No cache and no artifact backup — starting from an empty DB."; exit 0; fi
           mkdir -p data
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > /tmp/db.zip
           unzip -o /tmp/db.zip -d data/ && rm /tmp/db.zip
           ls -lh data/lol.duckdb && echo "♻️ Restored DuckDB from artifact $id"
 
-      - name: Run pipeline on DuckDB
+      - name: Fetch ${{ matrix.region }} and export delta
         working-directory: match-analytics-fastapi
         env:
-          DB_BACKEND: "duckdb"
-          DUCKDB_PATH: "data/lol.duckdb"
-          GAP_FILL_DISABLED: "1"
-          # Per-region Riot fetch deadline: 3 × 75 min + compute + cache I/O
-          # stays well under the 350-min job timeout (a timeout loses the run).
-          REFRESH_MAX_MINUTES: "75"
           RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
-          MAX_RU_IN: ${{ github.event.inputs.max_ru_per_run || '975000' }}
-          REGION_IN: ${{ github.event.inputs.region || 'all' }}
-          SKIP_REFRESH: ${{ github.event.inputs.skip_refresh || 'false' }}
-          # NOTE: DATABASE_URL intentionally UNSET — DuckDB needs no cloud DB.
+        run: |
+          mkdir -p data /tmp/delta
+          python duckdb_parallel.py schema data/lol.duckdb
+          python duckdb_parallel.py snapshot data/lol.duckdb /tmp/ids.parquet
+          python run_weekly_refresh.py --region "${{ matrix.region }}" \
+                 --skip-rates --skip-matchups --skip-build-order
+          python duckdb_parallel.py export data/lol.duckdb /tmp/ids.parquet \
+                 "${{ matrix.region }}" /tmp/delta/delta.duckdb
+          ls -lh /tmp/delta/delta.duckdb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: delta-${{ matrix.region }}
+          path: /tmp/delta/delta.duckdb
+          retention-days: 1
+
+  compute:
+    name: Merge + compute + publish
+    needs: fetch
+    # Runs even if a region failed (or fetch was skipped) — merges what exists.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    steps:
+      # The Sunday 00:00 UTC run is the weekly 90-day backup.
+      - name: Pick DuckDB backup retention
+        id: backup
+        run: |
+          if [ "$(date -u +%u)" = 7 ] && [ "$(date -u +%H)" -lt 6 ]; then echo "days=90"; else echo "days=7"; fi >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: chrszhu/lol
+          token: ${{ secrets.PRIVATE_REPO_PAT }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: match-analytics-fastapi/requirements.txt
+
+      - run: |
+          pip install -r match-analytics-fastapi/requirements.txt \
+                      -r match-analytics-fastapi/requirements-server.txt
+
+      - name: Restore DuckDB
+        uses: actions/cache/restore@v4
+        with:
+          path: match-analytics-fastapi/data/lol.duckdb
+          key: lol-duckdb-restore-only-${{ github.run_id }}
+          restore-keys: |
+            lol-duckdb-
+
+      - name: Restore DuckDB from artifact backup (cache miss only)
+        working-directory: match-analytics-fastapi
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f data/lol.duckdb ]; then echo "Cache restored — no fallback needed."; exit 0; fi
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=lol-duckdb-file&per_page=20" \
+                 --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .id // empty')
+          if [ -z "$id" ]; then echo "::warning::No cache and no artifact backup — starting from an empty DB."; exit 0; fi
+          mkdir -p data
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > /tmp/db.zip
+          unzip -o /tmp/db.zip -d data/ && rm /tmp/db.zip
+          ls -lh data/lol.duckdb && echo "♻️ Restored DuckDB from artifact $id"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: delta-*
+          path: /tmp/deltas
+
+      - name: Merge region deltas
+        working-directory: match-analytics-fastapi
         run: |
           mkdir -p data
-          # max_ru_per_run=0 → unlimited full seed (RU budgeting OFF).
-          # otherwise → enable the per-run cap so a smoke test fetches only a
-          # bounded number of matches, then proceeds to compute + export statics.
-          if [ "$MAX_RU_IN" = "0" ]; then
-            export RU_BUDGET_ENABLED=0
-            echo "🌱 Full-seed mode (no match cap)"
+          python duckdb_parallel.py schema data/lol.duckdb
+          shopt -s nullglob
+          deltas=(/tmp/deltas/*/delta.duckdb)
+          if [ ${#deltas[@]} -eq 0 ]; then
+            echo "::warning::No region deltas to merge (fetch skipped or every region failed)."
           else
-            export RU_BUDGET_ENABLED=1
-            export MAX_RU_PER_RUN="$MAX_RU_IN"
-            echo "🔬 Smoke-test mode: cap ~$((MAX_RU_IN / 650)) matches this run"
+            python duckdb_parallel.py merge data/lol.duckdb "${deltas[@]}"
           fi
 
-          SKIP=""
-          [ "$SKIP_REFRESH" = "true" ] && SKIP="--skip-refresh"
-
-          # One shared DuckDB file aggregates ALL regions. For region=all we fetch
-          # KR + EUW matches first (fetch-only), then run NA in FULL mode so the
-          # matchup/rate/build-order compute runs once over the combined data.
-          # Riot rate limits are per routing cluster (asia/europe/americas), so
-          # each region gets its own budget; each fetch is also bounded by the
-          # per-run match cap, keeping the whole job well under the 350-min limit.
-          run_full ()  { echo "=== $1 (full compute) ==="; python run_weekly_refresh.py --region "$1" $SKIP; }
-          run_fetch () { echo "=== $1 (fetch only) ===";  python run_weekly_refresh.py --region "$1" --skip-rates --skip-matchups --skip-build-order $SKIP; }
-
-          case "$REGION_IN" in
-            all|both) run_fetch kr; run_fetch euw1; run_full na1 ;;
-            kr)       run_full kr ;;
-            euw1)     run_full euw1 ;;
-            *)        run_full na1 ;;
-          esac
+      - name: Full compute (no fetch)
+        working-directory: match-analytics-fastapi
+        env:
+          RIOT_API_KEY: ${{ secrets.RIOT_API_KEY }}
+        run: python run_weekly_refresh.py --region na1 --skip-refresh
 
       # Commit the freshly-computed static datasets back to chrszhu/lol so the
-      # live site (Vercel) auto-redeploys with current DuckDB-produced data.
-      # Only runs if the pipeline step above succeeded (never commits partial
-      # output). Overlays onto the committed files — a champion with no new data
-      # this run simply keeps its last-good file (no deletions, no regressions).
-      # Requires PRIVATE_REPO_PAT to have Contents: WRITE on chrszhu/lol.
+      # live site (Vercel) auto-redeploys. Overlays onto the committed files —
+      # a champion with no new data this run keeps its last-good file.
       - name: Commit refreshed static-data back to chrszhu/lol
         working-directory: match-analytics-fastapi
         run: |
@@ -198,13 +236,9 @@ jobs:
           git commit -m "data: auto-refresh static datasets from DuckDB [skip ci]
 
           Scheduled DuckDB accumulation run ${GITHUB_RUN_ID}."
-          # Rebase onto anything pushed while this (multi-hour) run was going,
-          # otherwise the push is rejected, the job fails and the DuckDB cache
-          # for this whole run is never saved.
-          # --autostash: the pipeline also touches files outside the git add
-          # list above, and unstaged changes would otherwise block the rebase.
-          # If every attempt fails, warn but let the job succeed so the DuckDB
-          # cache is still saved; the next run re-commits fresh statics.
+          # Rebase onto anything pushed meanwhile; --autostash because the
+          # pipeline also touches files outside the add list above. On total
+          # failure, warn but continue so the DuckDB cache is still saved.
           pushed=0
           for attempt in 1 2 3; do
             if git pull --rebase --autostash origin main && git push; then pushed=1; break; fi
@@ -212,12 +246,10 @@ jobs:
           done
           [ "$pushed" = 1 ] || echo "::warning::static-data push failed after 3 attempts"
 
-      # DuckDB never shrinks its file after deletes (retention prune, pg_cache
-      # purge, rewritten cache rows), so rebuild it into a fresh file each run.
-      # Only swapped in if every table's row count matches; on any failure the
-      # original file is kept and the run still saves it.
+      # DuckDB never shrinks its file after deletes, so rebuild it into a fresh
+      # file. Only swapped in if every table's row count matches; on failure
+      # the original file is kept and still saved.
       - name: Compact DuckDB file
-        if: success()
         continue-on-error: true
         working-directory: match-analytics-fastapi
         run: |
@@ -243,24 +275,26 @@ jobs:
           print(f"Compacted {len(tables)} tables: {before/1048576:.0f} MB -> {os.path.getsize(src)/1048576:.0f} MB")
           EOF
 
-      # Each run saves a new run_id-keyed cache entry; drop all but the newest
-      # existing one (the copy this run restored). After this run's post-save
-      # there are exactly two: the previous state (rollback) + the new one.
+      - name: Save DuckDB cache
+        uses: actions/cache/save@v4
+        with:
+          path: match-analytics-fastapi/data/lol.duckdb
+          key: lol-duckdb-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Keep the two newest entries: this run's + the previous one (rollback).
       - name: Prune superseded DuckDB cache entries
-        if: success()
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           ids=$(gh cache list --repo "$GITHUB_REPOSITORY" --key lol-duckdb- \
-                  --sort created_at --order desc --limit 100 --json id --jq '.[1:][].id')
+                  --sort created_at --order desc --limit 100 --json id --jq '.[2:][].id')
           for id in $ids; do
             gh cache delete "$id" --repo "$GITHUB_REPOSITORY" && echo "deleted cache $id"
           done
           gh cache list --repo "$GITHUB_REPOSITORY" --key lol-duckdb-
 
       - name: Keep scheduled workflow enabled
-        if: success()
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -269,9 +303,6 @@ jobs:
       - name: Summarize DuckDB contents
         if: always()
         working-directory: match-analytics-fastapi
-        env:
-          DB_BACKEND: "duckdb"
-          DUCKDB_PATH: "data/lol.duckdb"
         run: |
           python - <<'EOF'
           import duckdb, os
@@ -279,36 +310,24 @@ jobs:
           if not os.path.exists(p):
               print("No DuckDB file produced."); raise SystemExit(0)
           con = duckdb.connect(p, read_only=True)
-          def c(t):
-              try: return con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-              except Exception as e: return f"(n/a: {e})"
-          print("📊 DuckDB row counts")
-          for t in ["summoners","seeded_players","ranked_stats","matches",
-                    "match_participants","match_item_events","match_bans",
-                    "champion_matchups","pg_cache"]:
-              print(f"   {t:22s} {c(t)}")
-          try:
-              rows = con.execute(
-                  "SELECT champion_name, COUNT(*) g FROM match_participants "
-                  "GROUP BY 1 ORDER BY 2 DESC LIMIT 10").fetchall()
-              print("🏆 Top champions by games:")
-              for name, g in rows: print(f"   {name:16s} {g}")
-          except Exception as e:
-              print("   (champion rollup n/a:", e, ")")
+          for t in ["seeded_players", "matches", "match_participants", "match_item_events",
+                    "champion_matchups", "pg_cache"]:
+              print(f"   {t:22s} {con.execute(f'SELECT count(*) FROM {t}').fetchone()[0]}")
+          print(con.execute("SELECT region, tier, count(*) FROM seeded_players GROUP BY ALL ORDER BY ALL").fetchall())
+          print(con.execute("SELECT split_part(match_id,'_',1) r, count(*) FROM matches GROUP BY 1 ORDER BY 1").fetchall())
           EOF
 
-      - name: Upload freshly-computed static-data (for inspection, NOT committed)
+      - name: Upload static-data (for inspection)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: duckdb-static-data
           path: match-analytics-fastapi/static-data/
-          retention-days: 14
+          retention-days: 7
           if-no-files-found: warn
 
       # Doubles as the backup the cache-miss fallback restores from, so only
-      # upload after a successful run. The Sunday 00:00 UTC run keeps its copy
-      # for 90 days; the rest for 7 (cache eviction window).
+      # upload after a successful run.
       - name: Upload DuckDB file (backup + local inspection)
         if: success()
         uses: actions/upload-artifact@v4
